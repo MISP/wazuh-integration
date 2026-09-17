@@ -123,12 +123,12 @@ Add the following content to the rules file:
         <description>MISP ERROR: Invalid MISP credentials, check your the api_key setting configured
             in the MISP integration is valid MISP AuthKey</description>
     </rule>
-    <rule id="100803" level="10">
+    <rule id="100804" level="10">
         <if_sid>100800</if_sid>
         <field name="misp_file_hashes.error">429</field>
         <description>MISP ERROR: Rate limit exceeded, too many requests</description>
     </rule>
-    <rule id="100804" level="10">
+    <rule id="100805" level="10">
         <if_sid>100800</if_sid>
         <field name="misp_file_hashes.error">500</field>
         <description>MISP ERROR: $(misp_file_hashes.description)</description>
