@@ -1,221 +1,139 @@
-# Wazuh MISP file hashes lookup integration
-Wazuh rules and integration script for querying file hashes against a MISP instance, generating alerts on matches, and optionally pushing sightings.
+# Wazuh MISP IoC lookup integration
 
-## Wazuh
-### Configuring directory monitoring
-First we need to configure our Wazuh agents to enable filesystem monitoring on the directories we are interested in.
+Checks the **IP addresses, domains, URLs and file hashes** in your Wazuh alerts against the indicators of compromise (IoCs) in your MISP instance. If MISP knows a value, Wazuh raises a level 12 alert with the MISP event title and a direct link to the event. Optionally, a sighting is pushed back to MISP.
 
-On Ubuntu the agent configuration file is usually located in `/var/ossec/etc/ossec.conf`.
+It works with any alert that contains such values, for example:
 
-We can instruct the Wazuh agent to monitor a directory using the `<directories>` configuration block as follows:
+- successful SSH, RDP, VPN or Office 365 logins from an IP listed in MISP
+- Suricata IDS alerts involving a known C2 server
+- Sysmon events with a known malicious domain, destination IP or process hash
+- new files (FIM) with a known malware hash
+
+| File | Purpose |
+|------|---------|
+| [`scripts/custom-misp_ioc.py`](scripts/custom-misp_ioc.py) | The integration script, runs on the Wazuh manager |
+| [`rules/misp_ioc_rules.xml`](rules/misp_ioc_rules.xml) | Wazuh rules that turn the MISP results into alerts |
+| [`EXAMPLES.md`](EXAMPLES.md) | Use cases, walkthroughs, Docker, tag filtering, tuning, operational notes |
+| [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) | Logs, manual test run, common problems, internal CA certificates |
+
+Tested with Wazuh 4.14.x and the Python 3.10 that ships with the Wazuh manager.
+
+## How it works
+
+`wazuh-integratord` passes every alert matching the `<integration>` filter to the script. The script extracts public IPs, domains, URLs and hashes from the alert, looks them up in MISP in one request (IDS-flagged attributes only, warninglists applied), and sends one result per match back to Wazuh. Integrations only see **alerts** (level ≥ 3), not every raw event, see [Integration or CDB list?](EXAMPLES.md#integration-or-cdb-list).
+
+## Requirements
+
+- Wazuh manager 4.x with root shell access. In a cluster: **every manager node**.
+- MISP reachable from all manager nodes via HTTPS, with a certificate the manager trusts.
+- A dedicated MISP user with an auth key.
+- MISP events with IDS-flagged `ip-src`, `ip-dst`, `domain`, `hostname`, `url`, `md5`, `sha1`, `sha256` (or composite) attributes.
+
+Python and `requests` ship with the Wazuh manager. Nothing has to be installed with `pip`.
+
+## Setup
+
+### 1. Create a MISP user and auth key
+
+1. **Administration → Add User**: a technical user (not a personal account), role **User**. **Read Only** is enough if you don't push sightings.
+2. **Administration → List Auth Keys → Add authentication key** for that user. Restrict *Allowed IPs* to your Wazuh managers. Copy the key, MISP shows it only once.
+3. Check the key from every manager node. A JSON document starting with `{"response"` means it works, a `403` means the key or the allowed IPs are wrong:
+
+```bash
+curl -s -X POST "https://misp.your-company.example/attributes/restSearch" \
+  -H "Authorization: YOUR_MISP_AUTH_KEY" -H "Accept: application/json" -H "Content-Type: application/json" \
+  -d '{"to_ids": 1, "limit": 1, "returnFormat": "json"}'
+```
+
+Feeds must be **fetched into events** (*Sync Actions → Feeds → Fetch and store all feed data*). Feeds that are only cached are not searched by `restSearch`. Also enable the MISP **warninglists** (public DNS resolvers, CDNs, cloud providers, top domains). They remove most false positives on IPs and domains.
+
+### 2. Install the script
+
+On **every** manager node:
+
+```bash
+cp scripts/custom-misp_ioc.py /var/ossec/integrations/custom-misp_ioc.py
+chown root:wazuh /var/ossec/integrations/custom-misp_ioc.py
+chmod 750        /var/ossec/integrations/custom-misp_ioc.py
+```
+
+The file name **must start with `custom-`**, otherwise Wazuh doesn't run it. Keep the first line (`#!/var/ossec/framework/python/bin/python3`), it makes the script use the Python that ships with Wazuh. For Docker, see [Running in Docker](EXAMPLES.md#running-in-docker).
+
+### 3. Configure the integration
+
+Add inside `<ossec_config>` of `/var/ossec/etc/ossec.conf` on **every** manager node:
 
 ```xml
-<ossec_config>
-  <syscheck>
-    <disabled>no</disabled>
-    <directories check_all="yes" realtime="yes">MONITORED_DIRECTORY_PATH</directories>
-  </syscheck>
-</ossec_config>
+<integration>
+  <name>custom-misp_ioc.py</name>
+  <hook_url>https://misp.your-company.example</hook_url>
+  <api_key>YOUR_MISP_AUTH_KEY</api_key>
+  <group>authentication_success,ids,syscheck</group>
+  <alert_format>json</alert_format>
+  <options>{
+      "ignore_domains": ["your-company.example"],
+      "push_sightings": true
+  }</options>
+</integration>
 ```
 
-> `check_all` allows checks of the file size, permissions, owner, last modification date, inode, and the hash sums (MD5, SHA1, and SHA256).
+`<group>` selects which alerts are checked (an alert in **any** of the groups). You can add `<rule_id>` and `<level>` filters; combined filters must **all** match. See [Which alerts to check](EXAMPLES.md#which-alerts-to-check) for more filters per use case.
 
-When a new file is added to the monitored directory, Wazuh generates an alert (`ID 554`) containing file metadata such as hashes, file size, name, and permissions.
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `fields` | `DEFAULT_FIELDS` in the script | Alert fields (dot notation) searched for IoCs. Replaces the default list, which covers common decoders, Sysmon, Suricata, Office 365 and FIM. |
+| `ignore_domains` | `[]` | Domains (and their subdomains) never sent to MISP. **Put your own and your internal domains here.** `.local`, `.lan`, `.internal`, `.corp`, `.home`, `.intranet`, `.localdomain` and `.arpa` are always ignored. |
+| `tags` | *(none)* | Only match attributes whose attribute or event carries **at least one** of these tags. See [Filtering by MISP tags](EXAMPLES.md#filtering-by-misp-tags). |
+| `exclude_tags` | *(none)* | Never match attributes whose attribute or event carries **any** of these tags. |
+| `enforce_warninglist` | `true` | Let MISP drop values that are on an enabled warninglist. |
+| `max_matches` | `50` | Maximum number of MISP attributes evaluated per alert. |
+| `timeout` | `10` | Seconds to wait for MISP per request. |
+| `retries` | `3` | How often a **timed-out** request is retried. |
+| `report_rate_limit` | `true` | Raise rule 100823 when MISP answers *429 Too Many Requests*. |
+| `push_sightings` | `false` | Add a sighting in MISP for each matched value. |
+| `sightings_source` | `wazuh` | The "source" shown for the sighting in MISP. |
+| `debug` | `false` | Write extracted IoCs, MISP requests and results to `/var/ossec/logs/integrations.log`. |
 
->
-> After making changes to the `ossec.conf` file, restart the Wazuh agent to apply the configuration changes.
-> 
-> `systemctl restart wazuh-agent`
-
-
-Now, create a file in the monitored directory and you should see an `ID 554` on the Wazuh Threat Hunting dashboard.
-
-![Wazuh Threat Hunting showing file creation events](images/wazuh_file_creation_alert_id_554.png)
-
-![Wazuh file creation alert details](images/wazuh_syscheck_file_creation_alert_details.png)
-
-## MISP integration
-Wazuh includes an *Integrator* module that lets us automate interactions with external services. It already provides built-in integrations for popular platforms like Slack, PagerDuty, VirusTotal, Shuffle, and Maltiverse. 
-
-In this lab, we’ll take advantage of its flexibility to build our own custom integration using a Python script. This will allow Wazuh to communicate with our MISP instance and automatically check new file hashes against known threat indicators.
-
-### MISP integration script
-
-Based on the VirusTotal integration script, we wrote a new script called `custom-misp-file-hashes.py`. This file must be placed in the `/var/ossec/integrations` directory in the Wazuh Server.
-
-
-Download the [custom-misp_file_hashes.py](scripts/custom-misp_file_hashes.py) script.
-After adding the script in the `/var/ossec/integrations` directory, we have to adjust the file permissions:
+### 4. Install the rules and restart
 
 ```bash
-chmod 750 misp_file_hashes.py
-chown root:wazuh misp_file_hashes.py
+cp rules/misp_ioc_rules.xml /var/ossec/etc/rules/misp_ioc_rules.xml
+chown wazuh:wazuh /var/ossec/etc/rules/misp_ioc_rules.xml
+chmod 660         /var/ossec/etc/rules/misp_ioc_rules.xml
+
+/var/ossec/bin/wazuh-analysisd -t      # no output and exit code 0 = configuration and rules OK
+systemctl restart wazuh-manager
+grep -iE 'integratord|duplicated' /var/ossec/logs/ossec.log | tail -5
 ```
 
+Expected: `wazuh-integratord: INFO: Enabling integration for: 'custom-misp_ioc.py'.` In a cluster, the rules file only goes on the **master**, it is synchronised to the workers.
 
-> **Important:** When creating a custom integration, the Python script file name **has** to start with `custom-`, otherwise the _Integrator_ module will ignore it. 
+| Rule | Level | Fires when |
+|------|-------|------------|
+| `100820` | 0 | Base rule, any result of the integration |
+| `100821` | **12** | **A value of the alert matched a MISP IoC** (one alert per value and MISP event) |
+| `100822` | 10 | MISP returned 403: wrong auth key, missing permissions or IP not allowed |
+| `100823` | 10 | MISP returned 429: rate limit reached |
+| `100824` | 10 | Any other error: timeout after all retries (408), connection or TLS error, HTTP 5xx |
 
-Next, configure Wazuh server to use this integration by adding the `<integration>` block to the `/var/ossec/etc/ossec.conf` file.
+> [!WARNING]
+> If other rules already use IDs 100820–100824, Wazuh ignores the duplicates and the integration silently stops alerting. Check with `grep -rlE 'id="1008(2[0-4])"' /var/ossec/etc/rules/` and renumber (including the `if_sid` references) if needed.
 
+### 5. Test
 
-```xml
-<ossec_config>
-    <integration>
-        <name>custom-misp_file_hashes.py</name>
-        <hook_url>https://YOUR_MISP_INSTANCE</hook_url>
-        <api_key>YOUR_API_KEY</api_key>
-        <group>syscheck</group>
-        <rule_id>554</rule_id>
-        <alert_format>json</alert_format>
-        <options>{
-              "timeout": 10,
-              "retries": 3,
-              "debug": false,
-              "tags": ["tlp:white", "tlp:clear", "malware"],
-              "push_sightings": true,
-              "sightings_source": "wazuh"
-          }
-        </options>
-    </integration>
-</ossec_config>
+Paste into `/var/ossec/bin/wazuh-logtest`:
+
+```json
+{"integration": "misp_ioc", "misp_ioc": {"value": "185.220.101.1", "type": "ip-src", "event_uuid": "e", "event_info": "Test event"}}
 ```
 
-* `<hook_url>`: Your MISP instance URL.
-* `<api_key>`: A valid MISP API AuthKey.
-* `<group>`: Filters alerts sent to the integration script only if they belong to a given list of groups. The allowed values are any rule group or comma-separated rule groups.
-* `<rule_id>`: filters alerts by rule ID. The allowed values are any rule group or comma-separated rule groups.
+Expected: `id: '100821'`, `level: '12'`. To test the script against MISP, see [Manual test run](TROUBLESHOOTING.md#manual-test-run). For end-to-end walkthroughs (EICAR file via FIM, SSH login), see [EXAMPLES.md](EXAMPLES.md).
 
->
-> After making changes to the `ossec.conf` file, restart the Wazuh Manager to apply the configuration changes.
-> 
-> `systemctl restart wazuh-manager`
+## Migrating from `custom-misp_file_hashes.py`
 
-### Wazuh rules
-Once we are receiving file creation alerts from our agent and these are being processed by our MISP integration, we need to define some rules in Wazuh.
+This integration replaces the earlier FIM-only `custom-misp_file_hashes.py`. Change `<name>` in `ossec.conf` to `custom-misp_ioc.py` and swap the rules file. The match rule is now `100821` (was `100802`) and fields are under `data.misp_ioc.*`. See [Migration details](EXAMPLES.md#migrating-from-custom-misp_file_hashespy).
 
-In the Wazuh UI, navigate to _Server Management_ → _Rules_, then click _(+) Add new rules file_.
+## References
 
-Name the file [misp_file_hashes.xml](rules/misp_file_hashes.xml).
-
-Add the following content to the rules file:
-
-```xml
-<group name="misp,malware,">
-    <rule id="100800" level="0">
-        <decoded_as>json</decoded_as>
-        <description>MISP: file hash check</description>
-        <field name="integration">misp_file_hashes</field>
-        <options>no_full_log</options>
-    </rule>
-    <rule id="100801" level="0">
-        <if_sid>100800</if_sid>
-        <field name="misp_file_hashes.found">0</field>
-        <description>MISP: file hash not found</description>
-    </rule>
-    <rule id="100802" level="12">
-        <if_sid>100800</if_sid>
-        <field name="misp_file_hashes.found">1</field>
-        <description>MISP: file hash matched</description>
-    </rule>
-    <rule id="100803" level="10">
-        <if_sid>100800</if_sid>
-        <field name="misp_file_hashes.error">403</field>
-        <description>MISP ERROR: Invalid MISP credentials, check your the api_key setting configured
-            in the MISP integration is valid MISP AuthKey</description>
-    </rule>
-    <rule id="100803" level="10">
-        <if_sid>100800</if_sid>
-        <field name="misp_file_hashes.error">429</field>
-        <description>MISP ERROR: Rate limit exceeded, too many requests</description>
-    </rule>
-    <rule id="100804" level="10">
-        <if_sid>100800</if_sid>
-        <field name="misp_file_hashes.error">500</field>
-        <description>MISP ERROR: $(misp_file_hashes.description)</description>
-    </rule>
-</group>
-```
-
-After saving the rules, restart the Wazuh Manager.
-
-### Test
-To trigger a positive match in MISP, add any of the `eicar.com` hashes to your MISP instance.
-
-* **MD5:** `44d88612fea8a8f36de82e1278abb02f`
-* **SHA1:** `3395856ce81f2b7382dee72602f798b642f14140`
-* **SHA256**: `275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f`
-
-> Make sure the event containing the hashes is visible to the user associated with the API AuthKey, otherwise no match will occur.
-
-Inside the monitored host, download [eicar.com](https://secure.eicar.org/eicar.com) file to the monitored directory.
-
-```bash
-curl -Lo /tmp/malicious-file.exe https://secure.eicar.org/eicar.com
-```
-
-If we go to the _Threat intelligence_ → _Threat Hunting_ → _Events_ panel in Wazuh, a rule `ID 554` and `ID 100802` should be created. 
-![Wazuh MISP file hash match alert](images/wazuh_misp_file_hash_match_alert.png)
-
-Done!
-
-Additionally, you can leverage Wazuh _Active Response_ module to act on this alert and automatically delete or run additional actions. Read more about this [here](https://documentation.wazuh.com/current/user-manual/capabilities/active-response/index.html) and check [this tutorial](https://wazuh.com/blog/detecting-and-responding-to-malicious-files-using-cdb-lists-and-active-response/). 
-
-
-### Debugging tips
-
-Inside the Wazuh server, check that file creations are generating alerts:
-```bash
-tail -f /var/ossec/logs/alerts/alerts.log
-```
-
-Enable _Integrator_ module logs:
-Open the `/var/ossec/etc/internal_options.conf` file and change the following configuration:
-
-```
-# Integrator daemon debug (server, local or Unix agent)
-integrator.debug=2
-```
-
-Restart Wazuh manager:
-`systemctl restart wazuh-manager`
-
-Check _Integrator_ daemon logs:
-```bash
-tail -f /var/ossec/logs/ossec.log | grep wazuh-integratord
-```
-
-To enable debug mode in the integration script, add the following JSON to the `<integration>` block:
-`{ "debug": true}`
-
-Example:
-```xml
-<ossec_config>
-    <integration>
-        <name>custom-misp_file_hashes.py</name>
-        <hook_url>https://YOUR_MISP_INSTANCE</hook_url>
-        <api_key>YOUR_API_KEY</api_key>
-        <group>syscheck</group>
-        <rule_id>554</rule_id>
-        <alert_format>json</alert_format>
-        <options>{ "debug": true}</options>
-    </integration>
-</ossec_config>
-```
-
-Check the integration script logs:
-```bash
-tail -f /var/ossec/logs/integrations.log
-```
-```
-# Running MISP File Hashes script
-# Opening alert file at '/tmp/custom-misp_file_hashes.py-1759768502-1854171349.alert' with '{'timestamp': '2025-10-06T16:35:02.239+0000', 'rule': {'level': 5, 'description': 'File added to the system.', 'id': '554', 'firedtimes': 1, 'mail': False, 'groups': ['ossec', 'syscheck', 'syscheck_entry_added', 'syscheck_file'], 'pci_dss': ['11.5'], 'gpg13': ['4.11'], 'gdpr': ['II_5.1.f'], 'hipaa': ['164.312.c.1', '164.312.c.2'], 'nist_800_53': ['SI.7'], 'tsc': ['PI1.4', 'PI1.5', 'CC6.1', 'CC6.8', 'CC7.2', 'CC7.3']}, 'agent': {'id': '001', 'name': 'misp-training-6', 'ip': '10.64.247.71'}, 'manager': {'name': 'wazuh-server'}, 'id': '1759768502.1515375', 'full_log': "File '/tmp/systemd-private-94bf61040c334f479bf6147139111b66-apache2.service-qI66Ip/tmp/php08wBlT' added\nMode: realtime\n", 'syscheck': {'path': '/tmp/systemd-private-94bf61040c334f479bf6147139111b66-apache2.service-qI66Ip/tmp/php08wBlT', 'mode': 'realtime', 'size_after': '5265586', 'perm_after': 'rw-------', 'uid_after': '33', 'gid_after': '33', 'md5_after': '15a579c2901ec26cbef176f52402c2ff', 'sha1_after': '34f3a15884a92eb4f3039f4779e321cc4ea8cff8', 'sha256_after': 'dbfc239b5b3544a692a1846fd8fd3e356f9f110c58406a688be542777cc5f783', 'uname_after': 'www-data', 'gname_after': 'www-data', 'mtime_after': '2025-10-06T16:35:02', 'inode_after': 235626, 'event': 'added'}, 'decoder': {'name': 'syscheck_new_entry'}, 'location': 'syscheck'}'
-# Requesting MISP information
-# Querying MISP API
-# Request result from MISP server: 1:misp_file_hashes:{"misp_file_hashes": {"error": 403, "description": "Error: Check credentials"}, "integration": "misp_file_hashes"}
-# Error: MISP credentials, required privileges error
-```
-
-**References:**
-* https://wazuh.com/blog/detecting-and-responding-to-malicious-files-using-cdb-lists-and-active-response/
 * https://documentation.wazuh.com/current/user-manual/manager/integration-with-external-apis.html
 * https://wazuh.com/blog/how-to-integrate-external-software-using-integrator/
