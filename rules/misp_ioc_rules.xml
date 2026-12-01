@@ -1,0 +1,35 @@
+<group name="misp,">
+    <!-- Base rule: every result the integration sends back to the manager -->
+    <rule id="100820" level="0">
+        <decoded_as>json</decoded_as>
+        <field name="integration">misp_ioc</field>
+        <description>MISP: IoC lookup result</description>
+        <options>no_full_log</options>
+    </rule>
+
+    <rule id="100821" level="12">
+        <if_sid>100820</if_sid>
+        <field name="misp_ioc.event_uuid" type="pcre2">.+</field>
+        <description>MISP: $(misp_ioc.type) $(misp_ioc.value) matched MISP event "$(misp_ioc.event_info)"</description>
+        <group>threat_intel,</group>
+    </rule>
+
+    <rule id="100822" level="10">
+        <if_sid>100820</if_sid>
+        <field name="misp_ioc.error">403</field>
+        <description>MISP ERROR: Invalid credentials, check the api_key of the MISP IoC integration</description>
+    </rule>
+
+    <rule id="100823" level="10">
+        <if_sid>100820</if_sid>
+        <field name="misp_ioc.error">429</field>
+        <description>MISP ERROR: Rate limit exceeded, too many requests</description>
+    </rule>
+
+    <!-- Any other error: timeout (408), connection/TLS errors, 5xx -->
+    <rule id="100824" level="10">
+        <if_sid>100820</if_sid>
+        <field name="misp_ioc.error" type="pcre2">.+</field>
+        <description>MISP ERROR $(misp_ioc.error): $(misp_ioc.description)</description>
+    </rule>
+</group>
